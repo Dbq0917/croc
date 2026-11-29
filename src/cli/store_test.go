@@ -259,3 +259,84 @@ func TestStoreCommandValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestStoreCommandConcurrentUploadsKeepBothReceipts(t *testing.T) {
+	configDir := t.TempDir()
+	t.Setenv("CROC_CONFIG_DIR", configDir)
+	t.Setenv("CROC_DO_CHECK", "0")
+	require.NoError(t, writeVersionCheckCache(filepath.Join(configDir, versionCheckCacheName), versionCheckCache{CheckedAt: time.Now(), LatestVersion: Version}))
+	service, err := storeapi.New(storeapi.Config{
+		Root: t.TempDir(), MaxTransferBytes: 8 << 20, MaxTotalBytes: 32 << 20,
+		MinFreeBytes: 1, MaxDownloads: 10, CreatePerHour: 100, MaxActiveUploads: 10, DisableRootLock: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, service.Close()) })
+	server := httptest.NewServer(service)
+	t.Cleanup(server.Close)
+	t.Setenv("CROC_STORE_URL", server.URL)
+
+	sourceDir := t.TempDir()
+	errs := make(chan error, 2)
+	for _, name := range []string{"first.txt", "second.txt"} {
+		file := filepath.Join(sourceDir, name)
+		require.NoError(t, os.WriteFile(file, []byte("concurrent stored upload "+name), 0600))
+		go func() {
+			// Mirror sendStored: two croc processes finishing an upload at
+			// the same time must both persist their revoke receipt.
+			result, err := new(storeclient.Client).UploadWithOptions(
+				t.Context(),
+				server.URL,
+				[]string{file},
+				storeclient.UploadOptions{Downloads: 1, Expiration: 24 * time.Hour},
+				newStoredCallbacks(io.Discard, true, "Uploading"),
+			)
+			if err != nil {
+				errs <- err
+				return
+			}
+			errs <- saveStoreReceipt(storeReceipt{
+				ID:          result.Share.ID,
+				Origin:      result.Share.Origin,
+				UploadToken: result.UploadToken,
+				ExpiresAt:   result.ExpiresAt,
+			})
+		}()
+	}
+	for range 2 {
+		require.NoError(t, <-errs)
+	}
+
+	receipts, err := readStoreReceipts()
+	require.NoError(t, err)
+	require.Len(t, receipts, 2)
+	require.NotEqual(t, receipts[0].ID, receipts[1].ID)
+}
+
+func TestSaveStoreReceiptPrunesExpiredFromDisk(t *testing.T) {
+	configDir := t.TempDir()
+	t.Setenv("CROC_CONFIG_DIR", configDir)
+	path, err := storeReceiptsPath(true)
+	require.NoError(t, err)
+	now := time.Now()
+	seed := []storeReceipt{
+		{ID: "expired", Origin: "https://example.com", UploadToken: "old", ExpiresAt: now.Add(-time.Hour)},
+		{ID: "active", Origin: "https://example.com", UploadToken: "keep", ExpiresAt: now.Add(time.Hour)},
+	}
+	bytes, err := json.Marshal(seed)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, bytes, 0600))
+
+	require.NoError(t, saveStoreReceipt(storeReceipt{
+		ID: "fresh", Origin: "https://example.com", UploadToken: "new", ExpiresAt: now.Add(time.Hour),
+	}))
+
+	bytes, err = os.ReadFile(path)
+	require.NoError(t, err)
+	var onDisk []storeReceipt
+	require.NoError(t, json.Unmarshal(bytes, &onDisk))
+	ids := make([]string, 0, len(onDisk))
+	for _, receipt := range onDisk {
+		ids = append(ids, receipt.ID)
+	}
+	require.Equal(t, []string{"active", "fresh"}, ids)
+}

@@ -47,11 +47,27 @@ func storeReceiptsPath(require bool) (string, error) {
 	return filepath.Join(directory, "store-receipts.json"), nil
 }
 
+func storeReceiptsLockPath(require bool) (string, error) {
+	directory, err := utils.GetConfigDir(require)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(directory, "store-receipts.lock"), nil
+}
+
 func readStoreReceipts() ([]storeReceipt, error) {
 	path, err := storeReceiptsPath(false)
 	if err != nil {
 		return nil, err
 	}
+	receipts, err := readStoreReceiptsFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return pruneExpiredStoreReceipts(receipts, time.Now()), nil
+}
+
+func readStoreReceiptsFile(path string) ([]storeReceipt, error) {
 	bytes, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -63,14 +79,17 @@ func readStoreReceipts() ([]storeReceipt, error) {
 	if err = json.Unmarshal(bytes, &receipts); err != nil {
 		return nil, err
 	}
-	now := time.Now()
+	return receipts, nil
+}
+
+func pruneExpiredStoreReceipts(receipts []storeReceipt, now time.Time) []storeReceipt {
 	active := receipts[:0]
 	for _, receipt := range receipts {
 		if receipt.ExpiresAt.After(now) {
 			active = append(active, receipt)
 		}
 	}
-	return active, nil
+	return active
 }
 
 func writeStoreReceipts(receipts []storeReceipt) error {
@@ -104,31 +123,53 @@ func writeStoreReceipts(receipts []storeReceipt) error {
 }
 
 func saveStoreReceipt(receipt storeReceipt) error {
-	receipts, err := readStoreReceipts()
-	if err != nil {
-		return err
-	}
-	filtered := receipts[:0]
-	for _, existing := range receipts {
-		if existing.ID != receipt.ID {
-			filtered = append(filtered, existing)
+	return updateStoreReceipts(func(receipts []storeReceipt) []storeReceipt {
+		filtered := receipts[:0]
+		for _, existing := range receipts {
+			if existing.ID != receipt.ID {
+				filtered = append(filtered, existing)
+			}
 		}
-	}
-	return writeStoreReceipts(append(filtered, receipt))
+		return append(filtered, receipt)
+	})
 }
 
 func removeStoreReceipt(id string) error {
-	receipts, err := readStoreReceipts()
+	return updateStoreReceipts(func(receipts []storeReceipt) []storeReceipt {
+		filtered := receipts[:0]
+		for _, receipt := range receipts {
+			if receipt.ID != id {
+				filtered = append(filtered, receipt)
+			}
+		}
+		return filtered
+	})
+}
+
+// updateStoreReceipts applies update to the receipts file under an exclusive
+// lock so concurrent croc processes cannot overwrite each other's entries.
+// Expired receipts are pruned and the pruned list is persisted, so expired
+// entries disappear from disk instead of lingering until the next read.
+func updateStoreReceipts(update func([]storeReceipt) []storeReceipt) error {
+	path, err := storeReceiptsPath(true)
 	if err != nil {
 		return err
 	}
-	filtered := receipts[:0]
-	for _, receipt := range receipts {
-		if receipt.ID != id {
-			filtered = append(filtered, receipt)
-		}
+	lockPath, err := storeReceiptsLockPath(true)
+	if err != nil {
+		return err
 	}
-	return writeStoreReceipts(filtered)
+	unlock, err := lockStoreReceipts(lockPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	receipts, err := readStoreReceiptsFile(path)
+	if err != nil {
+		return err
+	}
+	receipts = update(pruneExpiredStoreReceipts(receipts, time.Now()))
+	return writeStoreReceipts(receipts)
 }
 
 func storedCallbacks(quiet bool, operation string) storeclient.Callbacks {
