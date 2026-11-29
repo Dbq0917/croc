@@ -37,6 +37,9 @@ func overwriteTestClient(t *testing.T, file FileInfo, options Options) *Client {
 		if client.CurrentFile != nil {
 			_ = client.CurrentFile.Close()
 		}
+		if client.currentFileSpoolPath != "" {
+			_ = os.Remove(client.currentFileSpoolPath)
+		}
 	})
 	return client
 }
@@ -211,21 +214,42 @@ func TestReceiveStdinNamedFileCollision(t *testing.T) {
 				if got := client.FilesToTransfer[0].Name; got != wantName {
 					t.Fatalf("received filename = %q, want %q", got, wantName)
 				}
-				info, err := os.Lstat(wantName)
-				if err != nil {
-					t.Fatal(err)
-				}
 				if file.symlink != "" {
 					target, err := os.Readlink(wantName)
 					if err != nil || target != file.symlink {
 						t.Fatalf("received symlink target = %q, %v, want %q", target, err, file.symlink)
 					}
-				} else {
-					if !info.Mode().IsRegular() || info.Size() != file.size {
-						t.Fatalf("received file info = %+v, want regular file of size %d", info, file.size)
+				} else if file.size == 0 {
+					// Empty files land directly; there is nothing to spool.
+					info, err := os.Lstat(wantName)
+					if err != nil {
+						t.Fatal(err)
 					}
-					if file.size > 0 && (client.CurrentFile == nil || !client.lifecycleSnapshot().RecipientRequested) {
+					if !info.Mode().IsRegular() || info.Size() != 0 {
+						t.Fatalf("received empty file info = %+v, want regular file of size 0", info)
+					}
+				} else {
+					if client.CurrentFile == nil || !client.lifecycleSnapshot().RecipientRequested {
 						t.Fatal("approved file was not opened and requested")
+					}
+					// Chunks land in a spool outside the receive directory; the
+					// destination is published only once the transfer completes.
+					if client.currentFileSpoolPath == "" {
+						t.Fatal("approved file has no receive spool")
+					}
+					spoolInfo, err := os.Stat(client.currentFileSpoolPath)
+					if err != nil || spoolInfo.Size() != file.size {
+						t.Fatalf("receive spool info = %+v, %v, want size %d", spoolInfo, err, file.size)
+					}
+					if policy.rename {
+						if _, err := os.Lstat(wantName); !os.IsNotExist(err) {
+							t.Fatalf("destination published before completion: %v", err)
+						}
+					} else {
+						contents, err := os.ReadFile(wantName)
+						if err != nil || string(contents) != original {
+							t.Fatalf("destination changed before completion: %q, %v, want %q", contents, err, original)
+						}
 					}
 				}
 			})

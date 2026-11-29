@@ -244,6 +244,7 @@ type Client struct {
 	CurrentFileChunkCount  int
 	CurrentFileIsClosed    bool
 	LastFolder             string
+	currentFileSpoolPath   string
 
 	TotalSent              int64
 	TotalChunksTransferred int
@@ -820,6 +821,7 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
 	c.tailcat.terminal.Store(false)
 	c.CurrentFileChunkRanges = nil
 	c.CurrentFileChunkCount = 0
+	c.currentFileSpoolPath = ""
 	c.TotalSent = 0
 	c.TotalChunksTransferred = 0
 	c.numfinished = 0
@@ -3424,46 +3426,27 @@ func (c *Client) recipientInitializeFile() (err error) {
 			return err
 		}
 	}
-	var errOpen error
-	c.CurrentFile, errOpen = root.OpenFile(
-		pathToFile,
-		os.O_RDWR, 0o666)
-	var truncate bool // default false
+	if err = root.RejectSymlinkPath(pathToFile); err != nil {
+		log.Error(err)
+		return err
+	}
+	// Received chunks land in a private spool outside the receive directory;
+	// the destination is published atomically by commitReceivedFile once the
+	// file is complete, so an interrupted transfer never truncates or
+	// partially rewrites an existing destination.
+	file := c.FilesToTransfer[c.FilesToTransferCurrentNum]
+	c.CurrentFile, c.currentFileSpoolPath, err = c.openReceiveSpool(root, pathToFile, file)
+	if err != nil {
+		log.Error(err)
+		return err
+	}
 	c.CurrentFileChunkRanges = []int64{}
-	if errOpen == nil {
-		stat, _ := c.CurrentFile.Stat()
-		truncate = stat.Size() != c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
-		if !truncate {
-			// recipient requests the file and chunks (if empty, then should receive all chunks)
-			// TODO: determine the missing chunks
-			c.CurrentFileChunkRanges = utils.MissingChunksFile(
-				c.CurrentFile,
-				c.FilesToTransfer[c.FilesToTransferCurrentNum].Size,
-				models.TCP_BUFFER_SIZE/2,
-			)
-		}
-	} else {
-		c.CurrentFile, errOpen = root.OpenFile(pathToFile, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
-		if errOpen != nil {
-			errOpen = fmt.Errorf("could not create %s: %w", pathToFile, errOpen)
-			log.Error(errOpen)
-			return errOpen
-		}
-		errChmod := c.CurrentFile.Chmod(c.FilesToTransfer[c.FilesToTransferCurrentNum].Mode.Perm())
-		if errChmod != nil {
-			log.Error(errChmod)
-		}
-		truncate = true
-	}
-	if truncate {
-		err := c.CurrentFile.Truncate(c.FilesToTransfer[c.FilesToTransferCurrentNum].Size)
-		if err != nil {
-			err = fmt.Errorf("could not truncate %s: %w", pathToFile, err)
-			log.Error(err)
-			return err
-		}
-	}
-	c.markFileWrittenByReceiver(c.FilesToTransferCurrentNum)
+	// recipient requests the file and chunks (if empty, then should receive all chunks)
+	c.CurrentFileChunkRanges = utils.MissingChunksFile(
+		c.CurrentFile,
+		file.Size,
+		models.TCP_BUFFER_SIZE/2,
+	)
 	return
 }
 
@@ -3633,7 +3616,11 @@ func (c *Client) askReceiveOverwrite(ctx context.Context, root *receivefs.Root, 
 	promptSpacing := " "
 	if resumable {
 		var missingRanges []int64 // nil counts every chunk as missing, as for a file that cannot be opened
-		if existing, err := root.Open(path.Join(fileInfo.FolderRemote, fileInfo.Name)); err == nil {
+		// An interrupted transfer resumes from its spool, so report progress
+		// against the spool rather than the untouched destination.
+		if spoolRanges, found := c.receiveSpoolMissingChunks(fileInfo); found {
+			missingRanges = spoolRanges
+		} else if existing, err := root.Open(path.Join(fileInfo.FolderRemote, fileInfo.Name)); err == nil {
 			missingRanges = utils.MissingChunksFile(existing, fileInfo.Size, models.TCP_BUFFER_SIZE/2)
 			existing.Close()
 		}
@@ -3949,6 +3936,10 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 				log.Debugf("error closing %s: %v", receiveFile.Name(), err)
 			} else {
 				log.Debugf("Successful closing %s", receiveFile.Name())
+			}
+			if err = c.commitReceivedFile(); err != nil {
+				attempt.report(err)
+				return
 			}
 			if c.Options.Stdout || c.Options.SendingText {
 				pathToFile := path.Join(
