@@ -323,6 +323,10 @@ type Client struct {
 	exactHashPending         int
 	exactHashLocal           []byte
 	exactHashResults         map[int]bool
+	// receiveVerifier hashes received chunks in file order as they are
+	// written, so completion verifies the sender's advertised hash without a
+	// second full read of the destination.
+	receiveVerifier          *receiveVerifier
 	senderDataMu             sync.Mutex
 	senderChunkQueue         *requestedChunkQueue
 	senderDataAttempt        *transferAttemptState
@@ -823,6 +827,7 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
 	c.TotalSent = 0
 	c.TotalChunksTransferred = 0
 	c.numfinished = 0
+	c.resetReceiveVerifier()
 	if !c.Options.IsSender {
 		pakeInstance, err := pakekey.Init(
 			[]byte(c.pakePassphrase),
@@ -3463,6 +3468,18 @@ func (c *Client) recipientInitializeFile() (err error) {
 			return err
 		}
 	}
+	verifier, verifierErr := newReceiveVerifier(
+		c.FilesToTransferCurrentNum,
+		c.Options.HashAlgorithm,
+		c.FilesToTransfer[c.FilesToTransferCurrentNum].Size,
+		len(c.CurrentFileChunkRanges) == 0,
+	)
+	if verifierErr != nil {
+		return verifierErr
+	}
+	// The caller (recipientGetFileReady) holds receiveMutex while installing
+	// the file handle and verifier for the next transfer.
+	c.receiveVerifier = verifier
 	c.markFileWrittenByReceiver(c.FilesToTransferCurrentNum)
 	return
 }
@@ -3927,6 +3944,15 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 			attempt.report(err)
 			return
 		}
+		c.receiveMutex.Lock()
+		verifier := c.receiveVerifier
+		c.receiveMutex.Unlock()
+		if verifier != nil {
+			if verifyErr := verifier.accept(position, data[8:]); verifyErr != nil {
+				attempt.report(verifyErr)
+				return
+			}
+		}
 
 		c.receiveMutex.Lock()
 		if c.CurrentFileIsClosed || c.CurrentFile != receiveFile {
@@ -3950,6 +3976,15 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 			} else {
 				log.Debugf("Successful closing %s", receiveFile.Name())
 			}
+			// Verify the bytes that actually landed on disk against the
+			// sender's advertised hash before signaling completion. A failed
+			// verification deletes the corrupt file and aborts the transfer,
+			// including --stdout so corrupt bytes are never printed.
+			if verifyErr := c.verifyReceivedFile(c.FilesToTransferCurrentNum); verifyErr != nil {
+				attempt.report(verifyErr)
+				return
+			}
+			c.resetReceiveVerifier()
 			if c.Options.Stdout || c.Options.SendingText {
 				pathToFile := path.Join(
 					c.FilesToTransfer[c.FilesToTransferCurrentNum].FolderRemote,
